@@ -1,0 +1,17 @@
+{
+  "name": "ridelist-backend",
+  "version": "1.0.0",
+  "description": "student ride management backend",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "node app.js",
+    "seed": "node src/seed/seedData.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "better-sqlite3": "^9.4.3",
+    "cors": "^2.8.5",
+    "dayjs": "^1.11.10"
+  }
+}
