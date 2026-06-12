@@ -18,6 +18,7 @@ const leavesRoute = require("./src/routes/leaves");
 const ridesRoute = require("./src/rides/rides");
 const seatbeltsRoute = require("./src/routes/seatbelts");
 const statisticsRoute = require("./src/routes/statistics");
+const tempRoutingRoute = require("./src/routes/tempRouting");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -39,6 +40,7 @@ app.get("/", (req, res) => {
       rides: "/api/rides",
       seatbelts: "/api/seatbelts",
       statistics: "/api/statistics",
+      "temp-routing": "/api/temp-routing",
     },
   });
 });
@@ -51,6 +53,7 @@ app.use("/api/leaves", leavesRoute);
 app.use("/api/rides", ridesRoute);
 app.use("/api/seatbelts", seatbeltsRoute);
 app.use("/api/statistics", statisticsRoute);
+app.use("/api/temp-routing", tempRoutingRoute);
 
 app.use((err, req, res, next) => {
   console.error(err.stack);

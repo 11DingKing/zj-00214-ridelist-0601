@@ -1,17 +1,17 @@
-const Database = require('better-sqlite3');
-const path = require('path');
-const fs = require('fs');
+const Database = require("better-sqlite3");
+const path = require("path");
+const fs = require("fs");
 
-const dataDir = path.join(__dirname, '../../data');
+const dataDir = path.join(__dirname, "../../data");
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-const dbPath = path.join(dataDir, 'ridelist.db');
+const dbPath = path.join(dataDir, "ridelist.db");
 const db = new Database(dbPath);
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = ON");
 
 function initDatabase() {
   db.exec(`
@@ -93,10 +93,40 @@ function initDatabase() {
       actual_ride INTEGER DEFAULT 0,
       check_in_time TEXT,
       status TEXT DEFAULT 'pending',
+      temp_change_type TEXT DEFAULT NULL,
+      temp_request_id INTEGER DEFAULT NULL,
+      original_station_id INTEGER DEFAULT NULL,
       created_at TEXT DEFAULT (datetime('now', 'localtime')),
       FOREIGN KEY (daily_ride_id) REFERENCES daily_rides(id) ON DELETE CASCADE,
       FOREIGN KEY (student_id) REFERENCES students(id),
       FOREIGN KEY (station_id) REFERENCES stations(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS temp_routing_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL,
+      request_date TEXT NOT NULL,
+      shift TEXT DEFAULT 'morning',
+      original_route_id INTEGER NOT NULL,
+      original_station_id INTEGER NOT NULL,
+      new_route_id INTEGER NOT NULL,
+      new_station_id INTEGER NOT NULL,
+      change_type TEXT NOT NULL DEFAULT 'both',
+      reason TEXT,
+      status TEXT DEFAULT 'pending',
+      submitted_by TEXT,
+      parent_name TEXT,
+      parent_phone TEXT,
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      review_remark TEXT,
+      created_at TEXT DEFAULT (datetime('now', 'localtime')),
+      UNIQUE(student_id, request_date, shift),
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+      FOREIGN KEY (original_route_id) REFERENCES routes(id),
+      FOREIGN KEY (original_station_id) REFERENCES stations(id),
+      FOREIGN KEY (new_route_id) REFERENCES routes(id),
+      FOREIGN KEY (new_station_id) REFERENCES stations(id)
     );
 
     CREATE TABLE IF NOT EXISTS seatbelt_checks (
@@ -112,6 +142,24 @@ function initDatabase() {
       FOREIGN KEY (daily_ride_id) REFERENCES daily_rides(id) ON DELETE CASCADE
     );
   `);
+
+  const columns = db.prepare("PRAGMA table_info(ride_attendances)").all();
+  const colNames = columns.map((c) => c.name);
+  if (!colNames.includes("temp_change_type")) {
+    db.exec(`
+      ALTER TABLE ride_attendances ADD COLUMN temp_change_type TEXT DEFAULT NULL;
+    `);
+  }
+  if (!colNames.includes("temp_request_id")) {
+    db.exec(`
+      ALTER TABLE ride_attendances ADD COLUMN temp_request_id INTEGER DEFAULT NULL;
+    `);
+  }
+  if (!colNames.includes("original_station_id")) {
+    db.exec(`
+      ALTER TABLE ride_attendances ADD COLUMN original_station_id INTEGER DEFAULT NULL;
+    `);
+  }
 }
 
 initDatabase();

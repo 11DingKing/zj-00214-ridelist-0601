@@ -17,6 +17,9 @@ router.get("/daily", (req, res) => {
       SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
       SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
       SUM(CASE WHEN ra.status = 'extra' THEN 1 ELSE 0 END) as extra_count,
+      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_count,
+      SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_count,
+      SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_count,
       CASE 
         WHEN SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) > 0
         THEN ROUND(SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) * 100.0 / SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END), 2)
@@ -89,6 +92,9 @@ router.get("/range", (req, res) => {
       SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_total,
       SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_total,
       SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_total,
+      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_total,
+      SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_total,
+      SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_total,
       CASE 
         WHEN SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) > 0
         THEN ROUND(SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) * 100.0 / SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END), 2)
@@ -121,14 +127,19 @@ router.get("/absent/list", (req, res) => {
       dr.ride_date,
       dr.shift,
       p.name as parent_name,
-      p.phone as parent_phone
+      p.phone as parent_phone,
+      ra.temp_change_type,
+      orig_st.name as original_station_name,
+      trr.reason as temp_change_reason
     FROM ride_attendances ra
     LEFT JOIN students s ON ra.student_id = s.id
     LEFT JOIN stations st ON ra.station_id = st.id
     LEFT JOIN routes r ON st.route_id = r.id
     LEFT JOIN daily_rides dr ON ra.daily_ride_id = dr.id
     LEFT JOIN parents p ON p.student_id = s.id AND p.is_primary = 1
-    WHERE ra.status = 'absent'
+    LEFT JOIN stations orig_st ON ra.original_station_id = orig_st.id
+    LEFT JOIN temp_routing_requests trr ON ra.temp_request_id = trr.id
+    WHERE ra.status IN ('absent', 'temp_absent')
   `;
   let params = [];
   if (start_date) {
@@ -177,6 +188,9 @@ router.get("/route/summary", (req, res) => {
       COALESCE(ride_stats.actual_ride_total, 0) as actual_ride_total,
       COALESCE(ride_stats.leave_total, 0) as leave_total,
       COALESCE(ride_stats.absent_total, 0) as absent_total,
+      COALESCE(ride_stats.temp_removed_total, 0) as temp_removed_total,
+      COALESCE(ride_stats.temp_added_total, 0) as temp_added_total,
+      COALESCE(ride_stats.temp_absent_total, 0) as temp_absent_total,
       CASE 
         WHEN COALESCE(ride_stats.should_ride_total, 0) > 0
         THEN ROUND(COALESCE(ride_stats.actual_ride_total, 0) * 100.0 / COALESCE(ride_stats.should_ride_total, 0), 2)
@@ -197,7 +211,10 @@ router.get("/route/summary", (req, res) => {
         SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_total,
         SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_total,
         SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_total,
-        SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_total
+        SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_total,
+        SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_total,
+        SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_total,
+        SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_total
       FROM daily_rides dr
       LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
       ${dateCondition}

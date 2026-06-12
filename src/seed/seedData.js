@@ -104,6 +104,7 @@ function seedData() {
     db.exec("DELETE FROM seatbelt_checks");
     db.exec("DELETE FROM ride_attendances");
     db.exec("DELETE FROM daily_rides");
+    db.exec("DELETE FROM temp_routing_requests");
     db.exec("DELETE FROM leaves");
     db.exec("DELETE FROM parents");
     db.exec("DELETE FROM students");
@@ -124,6 +125,9 @@ function seedData() {
     );
     const insertLeave = db.prepare(
       "INSERT INTO leaves (student_id, leave_date, reason_type, reason_detail, submitted_by, status) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const insertTempRouting = db.prepare(
+      "INSERT INTO temp_routing_requests (student_id, request_date, shift, original_route_id, original_station_id, new_route_id, new_station_id, change_type, reason, status, submitted_by, parent_name, parent_phone, reviewed_by, reviewed_at, review_remark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     const insertDailyRide = db.prepare(
       "INSERT INTO daily_rides (ride_date, route_id, shift, status, driver, checker, depart_time) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -260,6 +264,123 @@ function seedData() {
     }
     console.log(`✅ 已创建 ${leaveRecords.length} 条请假记录`);
 
+    const tempRoutingReasons = [
+      { reason: "今天去奶奶家，需改乘2号线", change: "route" },
+      { reason: "临时去同学家，改坐3号线星河湾站", change: "route" },
+      { reason: "同一线路换站点上车", change: "station" },
+      { reason: "家长出差，孩子住外婆家，需换线路", change: "both" },
+    ];
+
+    const tempRoutingCount = Math.floor(allStudents.length * 0.05 * 7 * 0.5);
+    const tempRoutingRecords = [];
+    const usedTempRoutingKeys = new Set();
+
+    for (let i = 0; i < tempRoutingCount; i++) {
+      const student =
+        allStudents[Math.floor(Math.random() * allStudents.length)];
+      const date = dates[Math.floor(Math.random() * dates.length)];
+      const shift = Math.random() > 0.5 ? "morning" : "afternoon";
+      const key = `${student.id}-${date}-${shift}`;
+
+      if (usedTempRoutingKeys.has(key)) continue;
+      if (usedLeaveKeys.has(`${student.id}-${date}`)) continue;
+
+      usedTempRoutingKeys.add(key);
+
+      const reasonObj =
+        tempRoutingReasons[
+          Math.floor(Math.random() * tempRoutingReasons.length)
+        ];
+      const origRouteId = routeIds[student.route_code];
+      const origStationId = student.station_id;
+
+      const otherRouteCodes = Object.keys(routeIds).filter(
+        (c) => c !== student.route_code,
+      );
+      let newRouteId, newStationId, changeType;
+
+      if (reasonObj.change === "station") {
+        newRouteId = origRouteId;
+        const otherStations = stationIds[student.route_code].filter(
+          (s) => s.id !== origStationId,
+        );
+        if (otherStations.length === 0) continue;
+        newStationId =
+          otherStations[Math.floor(Math.random() * otherStations.length)].id;
+        changeType = "station_only";
+      } else if (reasonObj.change === "route") {
+        const newCode =
+          otherRouteCodes[Math.floor(Math.random() * otherRouteCodes.length)];
+        newRouteId = routeIds[newCode];
+        newStationId =
+          stationIds[newCode][
+            Math.floor(Math.random() * stationIds[newCode].length)
+          ].id;
+        changeType = origStationId === newStationId ? "route_only" : "both";
+      } else {
+        const newCode =
+          otherRouteCodes[Math.floor(Math.random() * otherRouteCodes.length)];
+        newRouteId = routeIds[newCode];
+        newStationId =
+          stationIds[newCode][
+            Math.floor(Math.random() * stationIds[newCode].length)
+          ].id;
+        changeType = "both";
+      }
+
+      const isApproved = Math.random() < 0.7;
+      const status = isApproved
+        ? "approved"
+        : Math.random() < 0.5
+          ? "pending"
+          : "rejected";
+      const reviewedBy = status !== "pending" ? "管理员" : null;
+      const reviewedAt = status !== "pending" ? `${date} 06:30:00` : null;
+      const reviewRemark =
+        status === "approved"
+          ? "同意"
+          : status === "rejected"
+            ? "理由不充分"
+            : null;
+
+      const parentInfo = db
+        .prepare(
+          "SELECT name, phone FROM parents WHERE student_id = ? AND is_primary = 1",
+        )
+        .get(student.id);
+
+      insertTempRouting.run(
+        student.id,
+        date,
+        shift,
+        origRouteId,
+        origStationId,
+        newRouteId,
+        newStationId,
+        changeType,
+        reasonObj.reason,
+        status,
+        parentInfo ? parentInfo.name : "",
+        parentInfo ? parentInfo.name : "",
+        parentInfo ? parentInfo.phone : "",
+        reviewedBy,
+        reviewedAt,
+        reviewRemark,
+      );
+
+      tempRoutingRecords.push({
+        student_id: student.id,
+        request_date: date,
+        shift,
+        status,
+        original_route_id: origRouteId,
+        new_route_id: newRouteId,
+        new_station_id: newStationId,
+        change_type: changeType,
+      });
+    }
+    console.log(`✅ 已创建 ${tempRoutingRecords.length} 条临时调线申请`);
+
     const drivers = ["张师傅", "李师傅", "王师傅"];
     const checkers = ["刘老师", "陈老师", "杨老师"];
 
@@ -295,6 +416,18 @@ function seedData() {
     const seatbeltRecords = [];
     let absentCount = 0;
 
+    const approvedTempRoutings = tempRoutingRecords.filter(
+      (r) => r.status === "approved",
+    );
+    const tempRemovedMap = {};
+    const tempAddedMap = {};
+    approvedTempRoutings.forEach((tr) => {
+      const key = `${tr.student_id}-${tr.request_date}-${tr.shift}`;
+      tempRemovedMap[key] = tr;
+      if (!tempAddedMap[tr.new_route_id]) tempAddedMap[tr.new_route_id] = [];
+      tempAddedMap[tr.new_route_id].push(tr);
+    });
+
     dailyRides.forEach((ride) => {
       const rideStudents = allStudents.filter((s) => {
         const station = stationIds[s.route_code].find(
@@ -308,6 +441,29 @@ function seedData() {
       });
 
       rideStudents.forEach((student) => {
+        const tempKey = `${student.id}-${ride.ride_date}-${ride.shift}`;
+        const tempRemoved = tempRemovedMap[tempKey];
+        if (tempRemoved && tempRemoved.original_route_id === ride.route_id) {
+          insertAttendance.run(
+            ride.id,
+            student.id,
+            student.station_id,
+            student.seat_number,
+            0,
+            0,
+            "temp_removed",
+            null,
+          );
+          attendanceRecords.push({
+            id: 0,
+            daily_ride_id: ride.id,
+            student_id: student.id,
+            actual_ride: 0,
+            seat_number: student.seat_number,
+          });
+          return;
+        }
+
         const isOnLeave = leaveRecords.some(
           (l) => l.student_id === student.id && l.leave_date === ride.ride_date,
         );
@@ -375,6 +531,59 @@ function seedData() {
             seat_number: student.seat_number,
             is_buckled: isBuckled,
           });
+        }
+      });
+
+      const addedToThisRoute = tempAddedMap[ride.route_id] || [];
+      addedToThisRoute.forEach((tr) => {
+        if (tr.request_date !== ride.ride_date || tr.shift !== ride.shift)
+          return;
+        const student = allStudents.find((s) => s.id === tr.student_id);
+        if (!student) return;
+        const newStation = stationIds[
+          Object.keys(routeIds).find((k) => routeIds[k] === tr.new_route_id)
+        ]?.find((s) => s.id === tr.new_station_id);
+        const actualRide = Math.random() < 0.9 ? 1 : 0;
+        const status = actualRide ? "temp_added" : "temp_absent";
+        const checkInTime = actualRide
+          ? ride.shift === "morning"
+            ? `${ride.ride_date} 07:${String(15 + Math.floor(Math.random() * 20)).padStart(2, "0")}:${String(Math.floor(Math.random() * 60)).padStart(2, "0")}`
+            : `${ride.ride_date} 16:${String(15 + Math.floor(Math.random() * 20)).padStart(2, "0")}:${String(Math.floor(Math.random() * 60)).padStart(2, "0")}`
+          : null;
+
+        const attInfo = insertAttendance.run(
+          ride.id,
+          student.id,
+          tr.new_station_id,
+          student.seat_number,
+          1,
+          actualRide,
+          status,
+          checkInTime,
+        );
+        attendanceRecords.push({
+          id: attInfo.lastInsertRowid,
+          daily_ride_id: ride.id,
+          student_id: student.id,
+          actual_ride: actualRide,
+          seat_number: student.seat_number,
+        });
+
+        if (actualRide === 1) {
+          const isBuckled = Math.random() < 0.95 ? 1 : 0;
+          const checkTime =
+            ride.shift === "morning"
+              ? `${ride.ride_date} 07:${String(35 + Math.floor(Math.random() * 10)).padStart(2, "0")}:${String(Math.floor(Math.random() * 60)).padStart(2, "0")}`
+              : `${ride.ride_date} 16:${String(35 + Math.floor(Math.random() * 10)).padStart(2, "0")}:${String(Math.floor(Math.random() * 60)).padStart(2, "0")}`;
+          insertSeatbelt.run(
+            ride.id,
+            student.seat_number,
+            student.id,
+            isBuckled,
+            checkTime,
+            checkers[Math.floor(Math.random() * checkers.length)],
+            isBuckled ? "" : "提醒后已系好",
+          );
         }
       });
     });

@@ -1,64 +1,10 @@
 const express = require("express");
 const router = express.Router();
 const db = require("../config/database");
+const { generateDailyRideWithTemp } = require("../routes/tempRouting");
 
 function generateDailyRide(ride_date, route_id, shift = "morning") {
-  const tx = db.transaction(() => {
-    const existing = db
-      .prepare(
-        "SELECT * FROM daily_rides WHERE ride_date = ? AND route_id = ? AND shift = ?",
-      )
-      .get(ride_date, route_id, shift);
-    if (existing) return existing;
-
-    const rideInfo = db
-      .prepare(
-        "INSERT INTO daily_rides (ride_date, route_id, shift) VALUES (?, ?, ?)",
-      )
-      .run(ride_date, route_id, shift);
-    const dailyRideId = rideInfo.lastInsertRowid;
-
-    const students = db
-      .prepare(
-        `
-      SELECT s.id as student_id, s.station_id, s.seat_number
-      FROM students s
-      JOIN stations st ON s.station_id = st.id
-      WHERE st.route_id = ? AND s.status = 'active'
-      ORDER BY st.sequence, s.id
-    `,
-      )
-      .all(route_id);
-
-    const leaves = db
-      .prepare(
-        "SELECT student_id FROM leaves WHERE leave_date = ? AND status = ?",
-      )
-      .all(ride_date, "approved");
-    const leaveStudentIds = new Set(leaves.map((l) => l.student_id));
-
-    const insertStmt = db.prepare(`
-      INSERT INTO ride_attendances (daily_ride_id, student_id, station_id, seat_number, should_ride, status)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-
-    students.forEach((stu) => {
-      const isOnLeave = leaveStudentIds.has(stu.student_id);
-      insertStmt.run(
-        dailyRideId,
-        stu.student_id,
-        stu.station_id,
-        stu.seat_number,
-        isOnLeave ? 0 : 1,
-        isOnLeave ? "leave" : "pending",
-      );
-    });
-
-    return db
-      .prepare("SELECT * FROM daily_rides WHERE id = ?")
-      .get(dailyRideId);
-  });
-  return tx();
+  return generateDailyRideWithTemp(ride_date, route_id, shift);
 }
 
 router.get("/", (req, res) => {
@@ -70,6 +16,8 @@ router.get("/", (req, res) => {
       SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
       SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
       SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
+      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_count,
+      SUM(CASE WHEN ra.temp_change_type = 'added' THEN 1 ELSE 0 END) as temp_added_count,
       COUNT(DISTINCT sc.id) as seatbelt_checks_count,
       SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as seatbelt_unchecked_count,
       SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as seatbelt_buckled_count,
@@ -153,10 +101,14 @@ router.get("/:id/attendances", (req, res) => {
   const { status } = req.query;
   let sql = `
     SELECT ra.*, s.name as student_name, s.gender, s.grade, s.class_no,
-      st.name as station_name, st.sequence as station_sequence
+      st.name as station_name, st.sequence as station_sequence,
+      orig_st.name as original_station_name,
+      trr.reason as temp_change_reason
     FROM ride_attendances ra
     LEFT JOIN students s ON ra.student_id = s.id
     LEFT JOIN stations st ON ra.station_id = st.id
+    LEFT JOIN stations orig_st ON ra.original_station_id = orig_st.id
+    LEFT JOIN temp_routing_requests trr ON ra.temp_request_id = trr.id
     WHERE ra.daily_ride_id = ?
   `;
   let params = [req.params.id];
@@ -189,9 +141,14 @@ router.post("/:id/checkin", (req, res) => {
   if (!attendance) {
     return res.status(404).json({ error: "该学生不在本趟车次名单中" });
   }
+  if (attendance.temp_change_type === "removed") {
+    return res.status(400).json({ error: "该学生已临时调出本线路，不可签到" });
+  }
   const isRide = actual_ride !== false ? 1 : 0;
   let status = attendance.status;
-  if (attendance.should_ride === 0) {
+  if (attendance.temp_change_type === "added") {
+    status = isRide ? "temp_added" : "temp_absent";
+  } else if (attendance.should_ride === 0) {
     status = isRide ? "extra" : "leave";
   } else {
     status = isRide ? "normal" : "absent";
@@ -238,9 +195,19 @@ router.post("/:id/batch-checkin", (req, res) => {
         )
         .get(req.params.id, item.student_id);
       if (att) {
+        if (att.temp_change_type === "removed") {
+          results.push({
+            student_id: item.student_id,
+            success: false,
+            error: "已临时调出本线路",
+          });
+          return;
+        }
         const isRide = item.actual_ride !== false ? 1 : 0;
         let status = att.status;
-        if (att.should_ride === 0) {
+        if (att.temp_change_type === "added") {
+          status = isRide ? "temp_added" : "temp_absent";
+        } else if (att.should_ride === 0) {
           status = isRide ? "extra" : "leave";
         } else {
           status = isRide ? "normal" : "absent";
