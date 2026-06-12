@@ -69,10 +69,15 @@ router.get("/", (req, res) => {
       SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_count,
       SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
       SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
-      SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count
+      SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
+      COUNT(DISTINCT sc.id) as seatbelt_checks_count,
+      SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as seatbelt_unchecked_count,
+      SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as seatbelt_buckled_count,
+      SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as seatbelt_unbuckled_count
     FROM daily_rides dr
     LEFT JOIN routes r ON dr.route_id = r.id
     LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
+    LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = dr.id AND sc.student_id = ra.student_id AND ra.actual_ride = 1
     WHERE 1=1
   `;
   let params = [];
@@ -114,7 +119,34 @@ router.get("/:id", (req, res) => {
     )
     .get(req.params.id);
   if (!ride) return res.status(404).json({ error: "趟次不存在" });
-  res.json(ride);
+
+  const seatbeltStatus = db
+    .prepare(
+      `
+    SELECT
+      COUNT(DISTINCT ra.id) as total_riders,
+      COUNT(DISTINCT sc.id) as seatbelt_checks_count,
+      SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as seatbelt_unchecked_count,
+      SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as seatbelt_buckled_count,
+      SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as seatbelt_unbuckled_count,
+      CASE
+        WHEN COUNT(DISTINCT sc.id) = 0 THEN 'not_initialized'
+        WHEN SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) > 0 THEN 'checking'
+        WHEN SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) > 0 THEN 'has_unbuckled'
+        ELSE 'ready'
+      END as seatbelt_check_status
+    FROM ride_attendances ra
+    LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = ra.daily_ride_id AND sc.student_id = ra.student_id
+    WHERE ra.daily_ride_id = ? AND ra.actual_ride = 1
+  `,
+    )
+    .get(req.params.id);
+
+  res.json({
+    ...ride,
+    ...seatbeltStatus,
+    can_depart: seatbeltStatus.seatbelt_check_status === "ready",
+  });
 });
 
 router.get("/:id/attendances", (req, res) => {
@@ -141,6 +173,13 @@ router.post("/:id/checkin", (req, res) => {
   const { student_id, actual_ride } = req.body;
   if (!student_id) {
     return res.status(400).json({ error: "学生ID必填" });
+  }
+  const ride = db
+    .prepare("SELECT * FROM daily_rides WHERE id = ?")
+    .get(req.params.id);
+  if (!ride) return res.status(404).json({ error: "趟次不存在" });
+  if (ride.depart_time) {
+    return res.status(400).json({ error: "该车次已发车，无法修改签到记录" });
   }
   const attendance = db
     .prepare(
@@ -182,6 +221,13 @@ router.post("/:id/batch-checkin", (req, res) => {
   const { attendances } = req.body;
   if (!Array.isArray(attendances)) {
     return res.status(400).json({ error: "参数格式错误" });
+  }
+  const ride = db
+    .prepare("SELECT * FROM daily_rides WHERE id = ?")
+    .get(req.params.id);
+  if (!ride) return res.status(404).json({ error: "趟次不存在" });
+  if (ride.depart_time) {
+    return res.status(400).json({ error: "该车次已发车，无法修改签到记录" });
   }
   const tx = db.transaction(() => {
     const results = [];
@@ -227,21 +273,80 @@ router.put("/:id/status", (req, res) => {
     .prepare("SELECT * FROM daily_rides WHERE id = ?")
     .get(req.params.id);
   if (!ride) return res.status(404).json({ error: "趟次不存在" });
-  let departTime = ride.depart_time;
+
   if (status === "departed" && !ride.depart_time) {
-    departTime = db.prepare("SELECT datetime('now', 'localtime')").get()[
+    const checkResult = db
+      .prepare(
+        `
+      SELECT
+        COUNT(DISTINCT ra.id) as total_riders,
+        COUNT(DISTINCT sc.id) as total_checks,
+        SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as unchecked_count,
+        SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as unbuckled_count
+      FROM ride_attendances ra
+      LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = ra.daily_ride_id AND sc.student_id = ra.student_id
+      WHERE ra.daily_ride_id = ? AND ra.actual_ride = 1
+    `,
+      )
+      .get(req.params.id);
+
+    if (checkResult.total_checks === 0) {
+      return res.status(400).json({
+        error: "发车前请先初始化安全带点检",
+        details: {
+          total_riders: checkResult.total_riders,
+          unchecked_count: checkResult.total_riders,
+          unbuckled_count: 0,
+        },
+      });
+    }
+
+    if (checkResult.unchecked_count > 0) {
+      return res.status(400).json({
+        error: `还有 ${checkResult.unchecked_count} 个座位未点检，请完成全部点检后再发车`,
+        details: {
+          total_riders: checkResult.total_riders,
+          unchecked_count: checkResult.unchecked_count,
+          unbuckled_count: checkResult.unbuckled_count,
+        },
+      });
+    }
+
+    if (checkResult.unbuckled_count > 0) {
+      return res.status(400).json({
+        error: `还有 ${checkResult.unbuckled_count} 名学生未系安全带，请确认所有学生系好安全带后再发车`,
+        details: {
+          total_riders: checkResult.total_riders,
+          unchecked_count: checkResult.unchecked_count,
+          unbuckled_count: checkResult.unbuckled_count,
+        },
+      });
+    }
+
+    const departTime = db.prepare("SELECT datetime('now', 'localtime')").get()[
       "datetime('now', 'localtime')"
     ];
+    db.prepare(
+      "UPDATE daily_rides SET status = ?, driver = ?, checker = ?, depart_time = ? WHERE id = ?",
+    ).run(
+      status || ride.status,
+      driver !== undefined ? driver : ride.driver,
+      checker !== undefined ? checker : ride.checker,
+      departTime,
+      req.params.id,
+    );
+  } else {
+    db.prepare(
+      "UPDATE daily_rides SET status = ?, driver = ?, checker = ?, depart_time = ? WHERE id = ?",
+    ).run(
+      status || ride.status,
+      driver !== undefined ? driver : ride.driver,
+      checker !== undefined ? checker : ride.checker,
+      ride.depart_time,
+      req.params.id,
+    );
   }
-  db.prepare(
-    "UPDATE daily_rides SET status = ?, driver = ?, checker = ?, depart_time = ? WHERE id = ?",
-  ).run(
-    status || ride.status,
-    driver !== undefined ? driver : ride.driver,
-    checker !== undefined ? checker : ride.checker,
-    departTime,
-    req.params.id,
-  );
+
   const updated = db
     .prepare("SELECT * FROM daily_rides WHERE id = ?")
     .get(req.params.id);
