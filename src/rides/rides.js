@@ -2,6 +2,14 @@ const express = require("express");
 const router = express.Router();
 const db = require("../config/database");
 const { generateDailyRideWithTemp } = require("../routes/tempRouting");
+const {
+  getRideListStats,
+  getSeatbeltStatusForRide,
+  getDepartCheckResult,
+  getRideSummary,
+  getAbsentStudentsForRide,
+  hasApprovedLeave,
+} = require("../utils/rideStats");
 
 function generateDailyRide(ride_date, route_id, shift = "morning") {
   return generateDailyRideWithTemp(ride_date, route_id, shift);
@@ -9,40 +17,11 @@ function generateDailyRide(ride_date, route_id, shift = "morning") {
 
 router.get("/", (req, res) => {
   const { ride_date, route_id, shift } = req.query;
-  let sql = `
-    SELECT dr.*, r.name as route_name, r.code as route_code,
-      COUNT(ra.id) as total_students,
-      SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_count,
-      SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
-      SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
-      SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
-      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_count,
-      SUM(CASE WHEN ra.temp_change_type = 'added' THEN 1 ELSE 0 END) as temp_added_count,
-      COUNT(DISTINCT sc.id) as seatbelt_checks_count,
-      SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as seatbelt_unchecked_count,
-      SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as seatbelt_buckled_count,
-      SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as seatbelt_unbuckled_count
-    FROM daily_rides dr
-    LEFT JOIN routes r ON dr.route_id = r.id
-    LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-    LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = dr.id AND sc.student_id = ra.student_id AND ra.actual_ride = 1
-    WHERE 1=1
-  `;
-  let params = [];
-  if (ride_date) {
-    sql += " AND dr.ride_date = ?";
-    params.push(ride_date);
-  }
-  if (route_id) {
-    sql += " AND dr.route_id = ?";
-    params.push(route_id);
-  }
-  if (shift) {
-    sql += " AND dr.shift = ?";
-    params.push(shift);
-  }
-  sql += " GROUP BY dr.id ORDER BY dr.ride_date DESC, dr.route_id, dr.shift";
-  const rides = db.prepare(sql).all(...params);
+  const rides = getRideListStats({
+    date: ride_date,
+    route_id,
+    shift,
+  });
   res.json(rides);
 });
 
@@ -68,27 +47,7 @@ router.get("/:id", (req, res) => {
     .get(req.params.id);
   if (!ride) return res.status(404).json({ error: "趟次不存在" });
 
-  const seatbeltStatus = db
-    .prepare(
-      `
-    SELECT
-      COUNT(DISTINCT ra.id) as total_riders,
-      COUNT(DISTINCT sc.id) as seatbelt_checks_count,
-      SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as seatbelt_unchecked_count,
-      SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as seatbelt_buckled_count,
-      SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as seatbelt_unbuckled_count,
-      CASE
-        WHEN COUNT(DISTINCT sc.id) = 0 THEN 'not_initialized'
-        WHEN SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) > 0 THEN 'checking'
-        WHEN SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) > 0 THEN 'has_unbuckled'
-        ELSE 'ready'
-      END as seatbelt_check_status
-    FROM ride_attendances ra
-    LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = ra.daily_ride_id AND sc.student_id = ra.student_id
-    WHERE ra.daily_ride_id = ? AND ra.actual_ride = 1
-  `,
-    )
-    .get(req.params.id);
+  const seatbeltStatus = getSeatbeltStatusForRide(req.params.id);
 
   res.json({
     ...ride,
@@ -146,11 +105,7 @@ router.post("/:id/checkin", (req, res) => {
   }
   const isRide = actual_ride !== false ? 1 : 0;
   let status = attendance.status;
-  const hasLeave = db
-    .prepare(
-      "SELECT id FROM leaves WHERE student_id = ? AND leave_date = ? AND status = 'approved'",
-    )
-    .get(student_id, ride.ride_date);
+  const hasLeave = hasApprovedLeave(student_id, ride.ride_date);
   if (attendance.temp_change_type === "added") {
     status = isRide ? "temp_added" : "temp_absent";
   } else if (hasLeave) {
@@ -203,9 +158,6 @@ router.post("/:id/batch-checkin", (req, res) => {
   if (ride.depart_time) {
     return res.status(400).json({ error: "该车次已发车，无法修改签到记录" });
   }
-  const leaveStmt = db.prepare(
-    "SELECT id FROM leaves WHERE student_id = ? AND leave_date = ? AND status = 'approved'",
-  );
   const tx = db.transaction(() => {
     const results = [];
     attendances.forEach((item) => {
@@ -225,7 +177,7 @@ router.post("/:id/batch-checkin", (req, res) => {
         }
         const isRide = item.actual_ride !== false ? 1 : 0;
         let status = att.status;
-        const hasLeave = leaveStmt.get(item.student_id, ride.ride_date);
+        const hasLeave = hasApprovedLeave(item.student_id, ride.ride_date);
         if (att.temp_change_type === "added") {
           status = isRide ? "temp_added" : "temp_absent";
         } else if (hasLeave) {
@@ -275,20 +227,7 @@ router.put("/:id/status", (req, res) => {
   if (!ride) return res.status(404).json({ error: "趟次不存在" });
 
   if (status === "departed" && !ride.depart_time) {
-    const checkResult = db
-      .prepare(
-        `
-      SELECT
-        COUNT(DISTINCT ra.id) as total_riders,
-        COUNT(DISTINCT sc.id) as total_checks,
-        SUM(CASE WHEN sc.check_time IS NULL THEN 1 ELSE 0 END) as unchecked_count,
-        SUM(CASE WHEN sc.is_buckled = 0 AND sc.check_time IS NOT NULL THEN 1 ELSE 0 END) as unbuckled_count
-      FROM ride_attendances ra
-      LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = ra.daily_ride_id AND sc.student_id = ra.student_id
-      WHERE ra.daily_ride_id = ? AND ra.actual_ride = 1
-    `,
-      )
-      .get(req.params.id);
+    const checkResult = getDepartCheckResult(req.params.id);
 
     if (checkResult.total_checks === 0) {
       return res.status(400).json({
@@ -383,47 +322,13 @@ router.put("/:id/status", (req, res) => {
     });
     tx();
 
-    const absentStudents = db
-      .prepare(
-        `
-      SELECT 
-        ra.*,
-        s.name as student_name,
-        s.grade,
-        s.class_no,
-        st.name as station_name,
-        p.name as parent_name,
-        p.phone as parent_phone,
-        p.relation as parent_relation
-      FROM ride_attendances ra
-      LEFT JOIN students s ON ra.student_id = s.id
-      LEFT JOIN stations st ON ra.station_id = st.id
-      LEFT JOIN parents p ON p.student_id = s.id AND p.is_primary = 1
-      WHERE ra.daily_ride_id = ? AND ra.status IN ('absent', 'temp_absent')
-      ORDER BY st.sequence, s.name
-    `,
-      )
-      .all(req.params.id);
+    const absentStudents = getAbsentStudentsForRide(req.params.id);
 
     const updated = db
       .prepare("SELECT * FROM daily_rides WHERE id = ?")
       .get(req.params.id);
 
-    const summary = db
-      .prepare(
-        `
-      SELECT
-        COUNT(ra.id) as total_students,
-        SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_count,
-        SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
-        SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
-        SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
-        SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_count
-      FROM ride_attendances ra
-      WHERE ra.daily_ride_id = ?
-    `,
-      )
-      .get(req.params.id);
+    const summary = getRideSummary(req.params.id);
 
     res.json({
       ...updated,

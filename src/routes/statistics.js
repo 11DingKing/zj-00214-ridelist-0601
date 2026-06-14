@@ -1,81 +1,25 @@
 const express = require("express");
 const router = express.Router();
 const db = require("../config/database");
+const {
+  getDailyRideStats,
+  getSeatbeltDailyStats,
+  getRangeStats,
+  getRouteSummaryStats,
+} = require("../utils/rideStats");
 
 router.get("/daily", (req, res) => {
   const { date, route_id } = req.query;
-  let sql = `
-    SELECT 
-      dr.ride_date,
-      dr.route_id,
-      r.name as route_name,
-      r.code as route_code,
-      dr.shift,
-      COUNT(ra.id) as total_students,
-      SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_count,
-      SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
-      SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
-      SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_count,
-      SUM(CASE WHEN ra.status = 'extra' THEN 1 ELSE 0 END) as extra_count,
-      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_count,
-      SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_count,
-      SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_count,
-      CASE 
-        WHEN SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) > 0
-        THEN ROUND(SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) * 100.0 / SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END), 2)
-        ELSE 0 
-      END as attendance_rate
-    FROM daily_rides dr
-    LEFT JOIN routes r ON dr.route_id = r.id
-    LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-    WHERE 1=1
-  `;
-  let params = [];
-  if (date) {
-    sql += " AND dr.ride_date = ?";
-    params.push(date);
-  }
-  if (route_id) {
-    sql += " AND dr.route_id = ?";
-    params.push(route_id);
-  }
-  sql += " GROUP BY dr.id ORDER BY dr.ride_date DESC, dr.route_id, dr.shift";
-  const stats = db.prepare(sql).all(...params);
+  const stats = getDailyRideStats(
+    { date, route_id },
+    { includeExtra: true },
+  );
   res.json(stats);
 });
 
 router.get("/seatbelt/daily", (req, res) => {
   const { date, route_id } = req.query;
-  let sql = `
-    SELECT 
-      dr.ride_date,
-      dr.route_id,
-      r.name as route_name,
-      dr.shift,
-      COUNT(sc.id) as total_checked,
-      SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as buckled_count,
-      SUM(CASE WHEN sc.is_buckled = 0 THEN 1 ELSE 0 END) as unbuckled_count,
-      CASE 
-        WHEN COUNT(sc.id) > 0
-        THEN ROUND(SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(sc.id), 2)
-        ELSE 0 
-      END as seatbelt_rate
-    FROM daily_rides dr
-    LEFT JOIN routes r ON dr.route_id = r.id
-    LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = dr.id
-    WHERE sc.id IS NOT NULL
-  `;
-  let params = [];
-  if (date) {
-    sql += " AND dr.ride_date = ?";
-    params.push(date);
-  }
-  if (route_id) {
-    sql += " AND dr.route_id = ?";
-    params.push(route_id);
-  }
-  sql += " GROUP BY dr.id ORDER BY dr.ride_date DESC, dr.route_id, dr.shift";
-  const stats = db.prepare(sql).all(...params);
+  const stats = getSeatbeltDailyStats({ date, route_id });
   res.json(stats);
 });
 
@@ -84,33 +28,7 @@ router.get("/range", (req, res) => {
   if (!start_date || !end_date) {
     return res.status(400).json({ error: "开始日期和结束日期必填" });
   }
-  let sql = `
-    SELECT 
-      dr.ride_date,
-      COUNT(DISTINCT dr.id) as ride_count,
-      SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_total,
-      SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_total,
-      SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_total,
-      SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_total,
-      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_total,
-      SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_total,
-      SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_total,
-      CASE 
-        WHEN SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) > 0
-        THEN ROUND(SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) * 100.0 / SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END), 2)
-        ELSE 0 
-      END as avg_attendance_rate
-    FROM daily_rides dr
-    LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-    WHERE dr.ride_date >= ? AND dr.ride_date <= ?
-  `;
-  let params = [start_date, end_date];
-  if (route_id) {
-    sql += " AND dr.route_id = ?";
-    params.push(route_id);
-  }
-  sql += " GROUP BY dr.ride_date ORDER BY dr.ride_date";
-  const stats = db.prepare(sql).all(...params);
+  const stats = getRangeStats({ start_date, end_date, route_id });
   res.json(stats);
 });
 
@@ -185,137 +103,19 @@ router.get("/absent/list", (req, res) => {
 
 router.get("/absent/daily-summary", (req, res) => {
   const { date, route_id } = req.query;
-  let sql = `
-    SELECT 
-      dr.ride_date,
-      dr.route_id,
-      r.name as route_name,
-      r.code as route_code,
-      dr.shift,
-      COUNT(ra.id) as total_students,
-      SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_count,
-      SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_count,
-      SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_count,
-      SUM(CASE 
-        WHEN ra.status = 'absent' 
-        AND NOT EXISTS (
-          SELECT 1 FROM leaves l 
-          WHERE l.student_id = ra.student_id 
-            AND l.leave_date = dr.ride_date 
-            AND l.status = 'approved'
-        )
-        THEN 1 ELSE 0 
-      END) as unexcused_absent_count,
-      SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_count,
-      SUM(CASE 
-        WHEN ra.status = 'absent' 
-        AND EXISTS (
-          SELECT 1 FROM leaves l 
-          WHERE l.student_id = ra.student_id 
-            AND l.leave_date = dr.ride_date 
-            AND l.status = 'approved'
-        )
-        THEN 1 ELSE 0 
-      END) as excused_absent_count,
-      SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_count,
-      SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_count
-    FROM daily_rides dr
-    LEFT JOIN routes r ON dr.route_id = r.id
-    LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-    WHERE 1=1
-  `;
-  let params = [];
-  if (date) {
-    sql += " AND dr.ride_date = ?";
-    params.push(date);
-  }
-  if (route_id) {
-    sql += " AND dr.route_id = ?";
-    params.push(route_id);
-  }
-  sql += " GROUP BY dr.id ORDER BY dr.ride_date DESC, dr.route_id, dr.shift";
-  const stats = db.prepare(sql).all(...params);
+  const stats = getDailyRideStats(
+    { date, route_id },
+    { includeAbsentDetail: true },
+  );
   res.json(stats);
 });
 
 router.get("/absent/route-summary", (req, res) => {
   const { start_date, end_date } = req.query;
-  let dateCondition = "";
-  let params = [];
-  if (start_date && end_date) {
-    dateCondition = "WHERE dr.ride_date >= ? AND dr.ride_date <= ?";
-    params.push(start_date, end_date);
-  } else if (start_date) {
-    dateCondition = "WHERE dr.ride_date >= ?";
-    params.push(start_date);
-  } else if (end_date) {
-    dateCondition = "WHERE dr.ride_date <= ?";
-    params.push(end_date);
-  }
-
-  const sql = `
-    SELECT 
-      r.id as route_id,
-      r.name as route_name,
-      r.code as route_code,
-      COALESCE(ride_stats.total_rides, 0) as total_rides,
-      COALESCE(ride_stats.should_ride_total, 0) as should_ride_total,
-      COALESCE(ride_stats.actual_ride_total, 0) as actual_ride_total,
-      COALESCE(ride_stats.leave_total, 0) as leave_total,
-      COALESCE(ride_stats.unexcused_absent_total, 0) as unexcused_absent_total,
-      COALESCE(ride_stats.excused_absent_total, 0) as excused_absent_total,
-      COALESCE(ride_stats.temp_absent_total, 0) as temp_absent_total,
-      COALESCE(ride_stats.temp_removed_total, 0) as temp_removed_total,
-      COALESCE(ride_stats.temp_added_total, 0) as temp_added_total,
-      CASE 
-        WHEN COALESCE(ride_stats.should_ride_total, 0) > 0
-        THEN ROUND(COALESCE(ride_stats.unexcused_absent_total, 0) * 100.0 / COALESCE(ride_stats.should_ride_total, 0), 2)
-        ELSE 0 
-      END as absent_rate,
-      CASE 
-        WHEN COALESCE(ride_stats.should_ride_total, 0) > 0
-        THEN ROUND(COALESCE(ride_stats.actual_ride_total, 0) * 100.0 / COALESCE(ride_stats.should_ride_total, 0), 2)
-        ELSE 0 
-      END as attendance_rate
-    FROM routes r
-    LEFT JOIN (
-      SELECT 
-        dr.route_id,
-        COUNT(DISTINCT dr.id) as total_rides,
-        SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_total,
-        SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_total,
-        SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_total,
-        SUM(CASE 
-          WHEN ra.status = 'absent' 
-          AND NOT EXISTS (
-            SELECT 1 FROM leaves l 
-            WHERE l.student_id = ra.student_id 
-              AND l.leave_date = dr.ride_date 
-              AND l.status = 'approved'
-          )
-          THEN 1 ELSE 0 
-        END) as unexcused_absent_total,
-        SUM(CASE 
-          WHEN ra.status = 'absent' 
-          AND EXISTS (
-            SELECT 1 FROM leaves l 
-            WHERE l.student_id = ra.student_id 
-              AND l.leave_date = dr.ride_date 
-              AND l.status = 'approved'
-          )
-          THEN 1 ELSE 0 
-        END) as excused_absent_total,
-        SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_total,
-        SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_total,
-        SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_total
-      FROM daily_rides dr
-      LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-      ${dateCondition}
-      GROUP BY dr.route_id
-    ) ride_stats ON ride_stats.route_id = r.id
-    ORDER BY r.id
-  `;
-  const stats = db.prepare(sql).all(...params);
+  const stats = getRouteSummaryStats(
+    { start_date, end_date },
+    { includeAbsentDetail: true },
+  );
   res.json(stats);
 });
 
@@ -405,75 +205,10 @@ router.get("/absent/details/:id", (req, res) => {
 
 router.get("/route/summary", (req, res) => {
   const { start_date, end_date } = req.query;
-  let dateCondition = "";
-  let params = [];
-  if (start_date && end_date) {
-    dateCondition = "WHERE dr.ride_date >= ? AND dr.ride_date <= ?";
-    params.push(start_date, end_date);
-  } else if (start_date) {
-    dateCondition = "WHERE dr.ride_date >= ?";
-    params.push(start_date);
-  } else if (end_date) {
-    dateCondition = "WHERE dr.ride_date <= ?";
-    params.push(end_date);
-  }
-
-  const sql = `
-    SELECT 
-      r.id as route_id,
-      r.name as route_name,
-      r.code as route_code,
-      COALESCE(ride_stats.total_rides, 0) as total_rides,
-      COALESCE(ride_stats.should_ride_total, 0) as should_ride_total,
-      COALESCE(ride_stats.actual_ride_total, 0) as actual_ride_total,
-      COALESCE(ride_stats.leave_total, 0) as leave_total,
-      COALESCE(ride_stats.absent_total, 0) as absent_total,
-      COALESCE(ride_stats.temp_removed_total, 0) as temp_removed_total,
-      COALESCE(ride_stats.temp_added_total, 0) as temp_added_total,
-      COALESCE(ride_stats.temp_absent_total, 0) as temp_absent_total,
-      CASE 
-        WHEN COALESCE(ride_stats.should_ride_total, 0) > 0
-        THEN ROUND(COALESCE(ride_stats.actual_ride_total, 0) * 100.0 / COALESCE(ride_stats.should_ride_total, 0), 2)
-        ELSE 0 
-      END as avg_attendance_rate,
-      COALESCE(seatbelt_stats.checked_total, 0) as seatbelt_checked_total,
-      COALESCE(seatbelt_stats.buckled_total, 0) as seatbelt_buckled_total,
-      CASE 
-        WHEN COALESCE(seatbelt_stats.checked_total, 0) > 0
-        THEN ROUND(COALESCE(seatbelt_stats.buckled_total, 0) * 100.0 / COALESCE(seatbelt_stats.checked_total, 0), 2)
-        ELSE 0 
-      END as seatbelt_rate
-    FROM routes r
-    LEFT JOIN (
-      SELECT 
-        dr.route_id,
-        COUNT(DISTINCT dr.id) as total_rides,
-        SUM(CASE WHEN ra.should_ride = 1 THEN 1 ELSE 0 END) as should_ride_total,
-        SUM(CASE WHEN ra.actual_ride = 1 THEN 1 ELSE 0 END) as actual_ride_total,
-        SUM(CASE WHEN ra.status = 'leave' THEN 1 ELSE 0 END) as leave_total,
-        SUM(CASE WHEN ra.status = 'absent' THEN 1 ELSE 0 END) as absent_total,
-        SUM(CASE WHEN ra.temp_change_type = 'removed' THEN 1 ELSE 0 END) as temp_removed_total,
-        SUM(CASE WHEN ra.temp_change_type = 'added' AND ra.actual_ride = 1 THEN 1 ELSE 0 END) as temp_added_total,
-        SUM(CASE WHEN ra.status = 'temp_absent' THEN 1 ELSE 0 END) as temp_absent_total
-      FROM daily_rides dr
-      LEFT JOIN ride_attendances ra ON ra.daily_ride_id = dr.id
-      ${dateCondition}
-      GROUP BY dr.route_id
-    ) ride_stats ON ride_stats.route_id = r.id
-    LEFT JOIN (
-      SELECT 
-        dr.route_id,
-        COUNT(sc.id) as checked_total,
-        SUM(CASE WHEN sc.is_buckled = 1 THEN 1 ELSE 0 END) as buckled_total
-      FROM daily_rides dr
-      LEFT JOIN seatbelt_checks sc ON sc.daily_ride_id = dr.id
-      ${dateCondition}
-      GROUP BY dr.route_id
-    ) seatbelt_stats ON seatbelt_stats.route_id = r.id
-    ORDER BY r.id
-  `;
-  const allParams = [...params, ...params];
-  const stats = db.prepare(sql).all(...allParams);
+  const stats = getRouteSummaryStats(
+    { start_date, end_date },
+    { includeSeatbelt: true },
+  );
   res.json(stats);
 });
 
